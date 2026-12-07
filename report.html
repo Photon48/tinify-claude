@@ -1,0 +1,279 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>tinify-claude — savings</title>
+<style>
+  :root {
+    color-scheme: light;
+    --plane: #f9f9f9;
+    --surface: #ffffff;
+    --text: #191919;
+    --text-2: #666666;
+    --hairline: #e7e7e7;
+    --border: rgba(11, 11, 11, 0.10);
+    --accent: #257de0;      /* what was kept */
+    --quiet: #c2c2c2;       /* what was stripped */
+    --good: #006c10;
+    --code-bg: #f3f3f3;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      color-scheme: dark;
+      --plane: #0b0b0b;
+      --surface: #191919;
+      --text: #efefef;
+      --text-2: #9c9c9c;
+      --hairline: #303030;
+      --border: rgba(255, 255, 255, 0.10);
+      --accent: #338ced;
+      --quiet: #474747;
+      --good: #53c556;
+      --code-bg: #242424;
+    }
+  }
+  * { box-sizing: border-box; }
+  html { background: var(--plane); }
+  body {
+    margin: 0; padding: 48px 20px 72px;
+    font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+    color: var(--text);
+  }
+  main { max-width: 720px; margin: 0 auto; }
+  header { display: flex; align-items: baseline; justify-content: space-between; gap: 16px; margin-bottom: 20px; }
+  .mark { font-weight: 650; letter-spacing: -0.01em; }
+  .mark span { color: var(--text-2); font-weight: 400; }
+  .when { color: var(--text-2); font-size: 13px; white-space: nowrap; }
+  .card {
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: 14px; padding: 28px; margin-bottom: 16px;
+  }
+  h2 { font-size: 13px; font-weight: 600; color: var(--text-2); margin: 0 0 16px; }
+  .session { font-size: 13px; color: var(--text-2); margin: 0 0 4px; overflow-wrap: anywhere; }
+
+  /* hero */
+  .hero { font-size: 76px; line-height: 1; font-weight: 650; letter-spacing: -0.035em; margin: 6px 0 10px; }
+  .hero-sub { font-size: 17px; margin: 0; }
+  .hero-sub b { font-weight: 600; }
+  .note { color: var(--text-2); font-size: 13px; margin: 18px 0 0; }
+
+  /* bars: one baseline, capped thickness, rounded data-end, value at the tip */
+  .rows { display: grid; gap: 10px; margin-top: 26px; }
+  .row { display: grid; grid-template-columns: var(--namecol, 64px) 1fr; align-items: center; gap: 12px; border-radius: 6px; outline: none; }
+  .row .name { font-size: 14px; line-height: 1.3; }
+  .row .name small { display: block; color: var(--text-2); font-size: 12px; }
+  .track { display: flex; align-items: center; gap: 8px; min-width: 0; border-left: 1px solid var(--hairline); padding: 3px 0; }
+  .bar {
+    height: 18px; flex: none; border-radius: 0 4px 4px 0;
+    width: calc((100% - 96px) * var(--f));
+    background: var(--quiet); transition: filter .12s;
+  }
+  .bar.kept { background: var(--accent); }
+  .row:hover .bar, .row:focus-visible .bar { filter: brightness(1.12) saturate(1.1); }
+  .row:focus-visible { box-shadow: 0 0 0 2px var(--accent); }
+  .tip-val { font-size: 13px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .breakdown { --namecol: 170px; }
+  .legend { display: flex; gap: 18px; font-size: 13px; color: var(--text-2); margin: -6px 0 0; }
+  .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 6px; background: var(--quiet); }
+  .legend i.kept { background: var(--accent); }
+
+  /* stat tiles */
+  .tiles { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; margin-bottom: 16px; }
+  .tile { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 18px 20px; }
+  .tile .label { font-size: 13px; color: var(--text-2); }
+  .tile .value { font-size: 24px; font-weight: 600; letter-spacing: -0.02em; margin: 2px 0; }
+  .tile .value .arrow { color: var(--text-2); font-weight: 400; }
+  .tile .sub { font-size: 13px; color: var(--text-2); }
+
+  /* resume */
+  .cmd { display: flex; align-items: center; gap: 10px; background: var(--code-bg); border-radius: 10px; padding: 10px 10px 10px 14px; margin-top: 8px; }
+  .cmd code { flex: 1; min-width: 0; overflow-wrap: anywhere; font: 13.5px/1.4 ui-monospace, "SF Mono", Menlo, monospace; }
+  .cmd button {
+    font: inherit; font-size: 13px; color: var(--text); cursor: pointer;
+    background: var(--surface); border: 1px solid var(--border); border-radius: 7px; padding: 5px 12px; min-width: 68px;
+  }
+  .cmd button:hover { border-color: var(--text-2); }
+  .where { font-size: 13px; color: var(--text-2); margin: 16px 0 0; }
+  .where:first-of-type { margin-top: 0; }
+
+  #tooltip {
+    position: fixed; z-index: 10; pointer-events: none; opacity: 0; transition: opacity .1s;
+    background: var(--text); color: var(--surface); border-radius: 8px; padding: 8px 11px; font-size: 13px; max-width: 260px;
+  }
+  #tooltip b { display: block; font-size: 15px; }
+  #tooltip span { opacity: .75; }
+
+  @media (max-width: 560px) {
+    body { padding-top: 28px; }
+    .card { padding: 22px 18px; }
+    .hero { font-size: 60px; }
+    .tiles { grid-template-columns: 1fr; }
+    .row, .breakdown .row { grid-template-columns: 1fr; gap: 4px; }
+  }
+</style>
+</head>
+<body>
+<main id="app"></main>
+<div id="tooltip" role="tooltip"></div>
+<script>
+const DATA = /*__TINIFY_DATA__*/null;
+
+const el = (tag, cls, text) => {
+  const n = document.createElement(tag);
+  if (cls) n.className = cls;
+  if (text != null) n.textContent = text;
+  return n;
+};
+const tok = n => n < 1000 ? String(n) : n < 10000 ? (n / 1000).toFixed(1) + "k" : Math.round(n / 1000) + "k";
+const size = b => b >= 1048576 ? (b / 1048576).toFixed(1) + " MB" : b >= 1024 ? Math.round(b / 1024) + " KB" : b + " B";
+const pct = (a, b) => b > 0 ? Math.round((b - a) / b * 100) : 0;
+const num = n => n.toLocaleString("en-US");
+const count = (n, one, many) => num(n) + " " + (n === 1 ? one : many);
+
+const tooltip = document.getElementById("tooltip");
+function tipFor(row, value, label) {
+  const show = (x, y) => {
+    tooltip.replaceChildren(el("b", null, value), el("span", null, label));
+    tooltip.style.opacity = 1;
+    const w = tooltip.offsetWidth, h = tooltip.offsetHeight;
+    tooltip.style.left = Math.max(8, Math.min(x + 14, innerWidth - w - 8)) + "px";
+    tooltip.style.top = Math.max(8, y - h - 12) + "px";
+  };
+  const hide = () => { tooltip.style.opacity = 0; };
+  row.addEventListener("pointermove", e => show(e.clientX, e.clientY));
+  row.addEventListener("pointerleave", hide);
+  row.addEventListener("focus", () => { const r = row.getBoundingClientRect(); show(r.left + 40, r.top); });
+  row.addEventListener("blur", hide);
+}
+
+// One bar row: name, a bar from the shared baseline, the figure at its tip.
+function barRow({ name, sub, frac, kept, figure, tipValue, tipLabel }) {
+  const row = el("div", "row");
+  row.tabIndex = 0;
+  const n = el("div", "name", name);
+  if (sub) n.append(el("small", null, sub));
+  const track = el("div", "track");
+  const bar = el("div", "bar" + (kept ? " kept" : ""));
+  bar.style.setProperty("--f", Math.max(0, Math.min(1, frac)).toFixed(4));
+  track.append(bar, el("span", "tip-val", figure));
+  row.append(n, track);
+  row.setAttribute("aria-label", `${name}: ${tipValue}. ${tipLabel}`);
+  tipFor(row, tipValue, tipLabel);
+  return row;
+}
+
+function copyBox(text) {
+  const box = el("div", "cmd");
+  const btn = el("button", null, "Copy");
+  btn.type = "button";
+  btn.addEventListener("click", async () => {
+    try { await navigator.clipboard.writeText(text); }
+    catch {
+      const t = el("textarea"); t.value = text; document.body.append(t); t.select();
+      document.execCommand("copy"); t.remove();
+    }
+    btn.textContent = "Copied";
+    setTimeout(() => { btn.textContent = "Copy"; }, 1400);
+  });
+  box.append(el("code", null, text), btn);
+  return box;
+}
+
+function render(d) {
+  const app = document.getElementById("app");
+  const t = d.tokens, s = d.stripped;
+  // under 5% is noise against an estimate
+  const saved = t.before > 0 && (t.before - t.after) / t.before >= 0.05;
+
+  const header = el("header");
+  const mark = el("div", "mark", "tinify-claude");
+  mark.append(el("span", null, " · savings"));
+  header.append(mark, el("div", "when", d.when));
+  app.append(header);
+
+  // Hero: the one number.
+  const hero = el("section", "card");
+  if (d.title) hero.append(el("p", "session", d.title));
+  if (saved) {
+    hero.append(el("h2", null, "Context saved"));
+    hero.append(el("div", "hero", "−" + pct(t.after, t.before) + "%"));
+    const sub = el("p", "hero-sub");
+    sub.append("The tiny copy starts at ", el("b", null, "~" + tok(t.after) + " tokens"),
+      " instead of ", el("b", null, tok(t.before)), ".");
+    hero.append(sub);
+    const rows = el("div", "rows");
+    rows.append(
+      barRow({ name: "Before", frac: 1, figure: tok(t.before) + " tokens",
+        tipValue: num(t.before) + " tokens", tipLabel: "what this session had loaded on its last turn" }),
+      barRow({ name: "After", frac: t.after / t.before, kept: true, figure: "~" + tok(t.after) + " tokens",
+        tipValue: "~" + num(t.after) + " tokens",
+        tipLabel: `${num(t.floor)} start-up cost + ~${num(t.prose)} of conversation` }));
+    hero.append(rows);
+    hero.append(el("p", "note",
+      `After is an estimate: the ${tok(t.floor)} tokens every session here starts with ` +
+      `(system prompt, tools, CLAUDE.md) plus the conversation that was kept.`));
+  } else {
+    hero.append(el("h2", null, "Saved on disk"));
+    hero.append(el("div", "hero", "−" + pct(d.disk.after, d.disk.before) + "%"));
+    hero.append(el("p", "hero-sub", "This session is still small, so the context it carries barely changes."));
+  }
+  app.append(hero);
+
+  // Tiles: the handful of supporting numbers.
+  const strippedCount = s.tool_calls.count + s.tool_results.count + s.thinking.count + s.images.count + s.abandoned.count;
+  const tiles = el("section", "tiles");
+  const tile = (label, valueNodes, sub) => {
+    const x = el("div", "tile");
+    const v = el("div", "value"); v.append(...valueNodes);
+    x.append(el("div", "label", label), v, el("div", "sub", sub));
+    return x;
+  };
+  tiles.append(
+    tile("On disk", [size(d.disk.before), el("span", "arrow", " → "), size(d.disk.after)],
+      "−" + pct(d.disk.after, d.disk.before) + "% smaller"),
+    tile("Kept, word for word", [count(d.messages.prompts + d.messages.replies, "message", "messages")],
+      `${count(d.messages.prompts, "prompt", "prompts")} · ${count(d.messages.replies, "reply", "replies")}`),
+    tile("Stripped", [count(strippedCount, "item", "items")], "tool work, thinking, retries"));
+  app.append(tiles);
+
+  // Where the original's weight was, largest first.
+  const parts = [
+    { name: "Conversation kept", sub: count(d.messages.prompts + d.messages.replies, "message", "messages"), bytes: d.disk.after, kept: true },
+    { name: "Tool results", sub: num(s.tool_results.count) + " stripped", bytes: s.tool_results.bytes },
+    { name: "Tool calls", sub: num(s.tool_calls.count) + " stripped", bytes: s.tool_calls.bytes },
+    { name: "Thinking", sub: count(s.thinking.count, "block", "blocks") + " stripped", bytes: s.thinking.bytes },
+    { name: "Images", sub: num(s.images.count) + " stripped", bytes: s.images.bytes },
+    { name: "Abandoned retries", sub: count(s.abandoned.count, "message", "messages") + " stripped", bytes: s.abandoned.bytes },
+    { name: "Bookkeeping", sub: count(s.bookkeeping.count, "record", "records") + " stripped", bytes: s.bookkeeping.bytes },
+  ].filter(p => p.bytes > 0).sort((a, b) => b.bytes - a.bytes);
+  const max = parts.length ? parts[0].bytes : 1;
+  const weight = el("section", "card");
+  weight.append(el("h2", null, "Where the original's " + size(d.disk.before) + " was"));
+  const legend = el("div", "legend");
+  const key = (cls, label) => { const k = el("span"); k.append(el("i", cls), label); return k; };
+  legend.append(key("kept", "Kept in the tiny copy"), key("", "Stripped"));
+  weight.append(legend);
+  const rows = el("div", "rows breakdown");
+  for (const p of parts) {
+    rows.append(barRow({ name: p.name, sub: p.sub, frac: p.bytes / max, kept: p.kept, figure: size(p.bytes),
+      tipValue: size(p.bytes),
+      tipLabel: `${p.name} · ${Math.round(p.bytes / d.disk.before * 100)}% of the original` }));
+  }
+  weight.append(rows);
+  app.append(weight);
+
+  // What to do next.
+  const next = el("section", "card");
+  next.append(el("h2", null, "Carry on in the tiny copy"));
+  next.append(el("p", "where", "In a Claude Code session"), copyBox("/resume " + d.new));
+  next.append(el("p", "where", "Or from a terminal"), copyBox("claude --resume " + d.new));
+  next.append(el("p", "where", "The original is untouched, with all its tool history"), copyBox("claude --resume " + d.old));
+  app.append(next);
+}
+
+if (DATA) render(DATA);
+else document.getElementById("app").append(el("p", null, "No data — run /tinify-claude inside a Claude Code session."));
+</script>
+</body>
+</html>

@@ -1,0 +1,389 @@
+#!/usr/bin/env bash
+# tinify-claude — make a tiny copy of a Claude Code session.
+#
+# The copy keeps the conversation itself: your prompts and Claude's written
+# replies, word for word. Everything else goes — tool calls, tool results,
+# thinking, pasted images, abandoned retries and the bookkeeping records. The
+# original session is never touched; the copy is a new session you resume.
+#
+# Lifted from lemux's digest. Works on macOS's bash 3.2. Needs jq.
+set -euo pipefail
+
+SELF_DIR=$(cd "$(dirname "$(readlink "$0" 2>/dev/null || echo "$0")")" && pwd)
+CLAUDE_DIR="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+PROJECTS="$CLAUDE_DIR/projects"
+REPORTS="${TMPDIR:-/tmp}"; REPORTS="${REPORTS%/}/tinify-claude"
+
+die() { echo "tinify-claude: $*" >&2; exit 1; }
+
+usage() {
+  cat <<'EOF'
+tinify-claude — a tiny copy of a Claude Code session: prompts and replies only
+
+  tinify-claude [--session <id>] [--no-open] [--no-animation]
+
+  --session <id>    the session to copy (default: the session this runs inside,
+                    else the newest one in this folder)
+  --no-open         don't open the savings report in the browser
+  --no-animation    show the result without motion
+
+Inside Claude Code, type /tinify-claude: the session closes, the tiny copy is
+made, and Claude Code opens again on it. That restart needs the shell hook
+(install.sh adds it); without it the copy is made and you resume it yourself.
+The original is never changed. Resume a copy with: claude --resume <new id>
+EOF
+}
+
+munge() { printf '%s' "$1" | sed 's/[^A-Za-z0-9]/-/g'; }
+new_uuid() { uuidgen | tr '[:upper:]' '[:lower:]'; }
+fsize() { stat -f %z "$1" 2>/dev/null || stat -c %s "$1"; }
+
+hsize() {
+  awk -v b="${1:-0}" 'BEGIN{
+    if (b >= 1048576) printf "%.1fMB", b/1048576
+    else if (b >= 1024) printf "%.0fKB", b/1024
+    else printf "%dB", b}'
+}
+ktok() {
+  awk -v t="${1:-0}" 'BEGIN{
+    if (t >= 10000) printf "%.0fk", t/1000
+    else if (t >= 1000) printf "%.1fk", t/1000
+    else printf "%d", t}'
+}
+
+find_session() { # id — the transcript for a session id, wherever its folder is
+  local f
+  for f in "$PROJECTS"/*/"$1".jsonl; do
+    [[ -f "$f" ]] && { printf '%s' "$f"; return; }
+  done
+  return 0
+}
+
+newest_here() { # the most recently written transcript for the current folder
+  local d="$PROJECTS/$(munge "$PWD")"
+  [[ -d "$d" ]] || return 0
+  ls -t "$d"/*.jsonl 2>/dev/null | head -1
+}
+
+# The one pass over the transcript. A transcript is a TREE, not a list:
+# retries, message edits and /clear leave abandoned branches behind in the
+# file. Only the newest leaf's ancestor chain was ever really the conversation,
+# so we walk parentUuid back from it and ignore the rest. From that chain only
+# prose survives — every block that isn't text goes, as do the meta records.
+# parentUuid is re-chained across the survivors so --resume still walks one
+# unbroken thread. fromjson? shrugs off a half-written last line (the session
+# is mid-turn when the slash command runs).
+#
+# Emits one JSON object: {kept: [records…], stats: {…}}.
+TINIFY_JQ='
+def bytes: tojson | utf8bytelength;
+def is_msg: .type=="user" or .type=="assistant";
+# our own slash command, mid-flight, is not part of the conversation
+def is_self: (.message.content | tostring) | test("<command-name>/?tinify-claude</command-name>");
+
+. as $all
+| (map(select(.uuid != null)) | INDEX(.uuid)) as $by
+| (map(select(is_msg and (.isSidechain != true))) | last | .uuid) as $leaf
+| (if $leaf == null then []
+   else [ $leaf | recurse(. as $u | $by[$u].parentUuid | select(. != null)) ]
+        | reverse | map($by[.] | select(. != null)) end) as $chain
+| ($chain | map(select(is_msg))) as $live
+| ($live | map(.uuid) | INDEX(.)) as $onchain
+# everything from our own invocation onwards is dropped from the copy (and is
+# not counted as abandoned either — it is on the live thread)
+| ($live | map(is_self) | index(true)) as $cut
+| (if $cut == null then $live else $live[:$cut] end) as $live
+| [ $live[]
+    | if (.message.content|type)=="array"
+        then (.message.content |= map(select(.type? == "text"))) | del(.toolUseResult)
+      else . end
+    | select((.message.content|type) != "array" or (.message.content|length) > 0)
+    | .sessionId = $sid ] as $a
+| [ range(0; $a|length) as $i
+    | $a[$i] | .parentUuid = (if $i==0 then null else $a[$i-1].uuid end) ] as $kept
+| [ $live[] | select((.message.content|type)=="array") | .message.content[] ] as $blocks
+| def blk(f): [ $blocks[] | select(f) ] | {count: length, bytes: (map(bytes) | add // 0)};
+  # Off the live thread. Parallel tool calls leave their results on side
+  # branches of the tree — those are tool results, not abandoned prompts.
+  def only_results: (.message.content|type)=="array"
+    and (.message.content | length > 0 and all(.type? == "tool_result"));
+  ($all | map(select(is_msg and ($onchain[.uuid // ""] == null)))) as $offall
+| ($offall | map(select(only_results))) as $offres
+| ($offall | map(select(only_results | not))) as $off
+| ($all | map(select(is_msg | not))) as $meta
+| [ $all[] | select(.type=="assistant") | .message.usage | select(. != null)
+    | (.input_tokens//0) + (.cache_read_input_tokens//0) + (.cache_creation_input_tokens//0)
+    | select(. > 0) ] as $usage
+| ([ $kept[] | .message.content
+     | if type=="string" then . else ([.[]? | select(.type=="text") | .text] | join(" ")) end ]
+   | join(" ") | length) as $prose
+| { kept: $kept,
+    stats: {
+      # the title the session already has, else the opening of its first real prompt
+      title: ([ $all[] | select(.type=="ai-title" or .type=="custom-title")
+                | (.customTitle // .aiTitle) | select(. != null) ] | last
+              // ([ $kept[] | select(.type=="user") | .message.content
+                    | if type=="string" then . else (map(.text) | join(" ")) end
+                    | gsub("\\s+"; " ") | select(startswith("<") | not) ] | first
+                  | if . == null then "" elif length > 60 then .[:60] + "…" else . end)),
+      cwd: ([ $all[] | .cwd | select(. != null) ] | last // ""),
+      messages: {
+        prompts: ($kept | map(select(.type=="user")) | length),
+        replies: ($kept | map(select(.type=="assistant")) | length)
+      },
+      stripped: {
+        tool_results: (blk(.type? == "tool_result")
+                       | .bytes += ([ $live[] | .toolUseResult | select(. != null) | bytes ] | add // 0)
+                       | .count += ($offres | length)
+                       | .bytes += ($offres | map(bytes) | add // 0)),
+        tool_calls:   blk(.type? == "tool_use" or .type? == "server_tool_use"),
+        thinking:     blk(.type? == "thinking" or .type? == "redacted_thinking"),
+        images:       blk(.type? == "image" or .type? == "document"),
+        abandoned:    {count: ($off | length),  bytes: ($off | map(bytes) | add // 0)},
+        bookkeeping:  {count: ($meta | length), bytes: ($meta | map(bytes) | add // 0)}
+      },
+      # the live thread in order, as [kind, weight] — what the animation draws
+      seq: [ $live[] | .message.content
+             | if type=="string" then ["k", (length / 2.5 | floor)]
+               else .[] | (if .type? == "text" then ["k", ((.text | length) / 2.5 | floor)]
+                           elif .type? == "tool_use" or .type? == "server_tool_use" then ["c", bytes]
+                           elif .type? == "thinking" or .type? == "redacted_thinking" then ["t", bytes]
+                           elif .type? == "image" or .type? == "document" then ["i", bytes]
+                           else ["r", bytes] end) end ],
+      tokens: {
+        before: ($usage | last // 0),
+        floor:  ($usage | first // 0),
+        prose:  ($prose / 2.5 | floor)
+      }
+    } }
+'
+
+# ---- restarting Claude Code on the copy -------------------------------------
+#
+# Nothing running inside a session can start a new one in your terminal, and
+# Claude Code keeps what it runs away from the terminal anyway. So the restart
+# is done from the outside, by plain process rules: the shell hook runs
+# `tinify-claude run` in place of `claude`; that starts Claude Code, waits for
+# it to exit and, if /tinify-claude left a request on the way out, makes the
+# copy and starts Claude Code again on it.
+
+launch() { # real handoff args… — Claude Code, knowing where to leave a request.
+  # sh notes its own pid and then becomes claude, so the pid is claude's.
+  local real="$1" handoff="$2"; shift 2
+  TINIFY_HANDOFF="$handoff" /bin/sh -c 'TINIFY_CLAUDE_PID=$$ exec "$0" "$@"' "$real" "$@"
+}
+
+carry_flags() { # args… → KEEP: the launch options that should survive a restart.
+  # The prompt and the choice of session (-c, -r, --session-id…) do not.
+  KEEP=()
+  local a
+  while (($#)); do
+    a="$1"; shift
+    case "$a" in
+      --dangerously-skip-permissions|--allow-dangerously-skip-permissions|--chrome|--no-chrome|\
+      --ide|--verbose|--bare|--brief|--strict-mcp-config|--safe-mode|--restricted|\
+      --disable-slash-commands|--ax-screen-reader)
+        KEEP+=("$a") ;;
+      --model|--effort|--permission-mode|--fallback-model|--agent|--agents|--settings|\
+      --setting-sources|--system-prompt|--append-system-prompt|--system-prompt-file|\
+      --append-system-prompt-file|--plugin-dir|--plugin-url|--autocompact|--debug-file)
+        if (($#)); then KEEP+=("$a" "$1"); shift; fi ;;
+      --add-dir|--mcp-config|--allowedTools|--allowed-tools|--disallowedTools|\
+      --disallowed-tools|--tools|--betas)
+        KEEP+=("$a")
+        while (($#)) && [[ "$1" != -* ]]; do KEEP+=("$1"); shift; done ;;
+      --model=*|--effort=*|--permission-mode=*|--fallback-model=*|--agent=*|--agents=*|\
+      --settings=*|--setting-sources=*|--system-prompt=*|--append-system-prompt=*|\
+      --system-prompt-file=*|--append-system-prompt-file=*|--plugin-dir=*|--plugin-url=*|\
+      --autocompact=*|--debug-file=*|--add-dir=*|--mcp-config=*|--allowedTools=*|\
+      --allowed-tools=*|--disallowedTools=*|--disallowed-tools=*|--tools=*|--betas=*)
+        KEEP+=("$a") ;;
+    esac
+  done
+}
+
+cmd_run() { # args… — what the shell hook runs in place of `claude`
+  local real handoff rc=0 sid stamp new
+  real=$(type -P claude) || { echo "claude: command not found" >&2; exit 127; }
+  [[ -t 0 && -t 1 ]] || exec "$real" "$@"   # piped or scripted: nothing to restart
+  handoff=$(mktemp "${TMPDIR:-/tmp}/tinify-handoff.XXXXXX" 2>/dev/null) || exec "$real" "$@"
+  trap "rm -f $(printf '%q' "$handoff") $(printf '%q' "$handoff.new")" EXIT
+  launch "$real" "$handoff" "$@" || rc=$?
+  while [[ -s "$handoff" ]]; do
+    sid="" stamp=""
+    read -r sid stamp <"$handoff" || true
+    : >"$handoff"
+    # only a request made in the last few seconds counts, never a stale one
+    [[ "$sid" =~ ^[A-Za-z0-9-]+$ && "$stamp" =~ ^[0-9]+$ ]] || break
+    (( $(date +%s) - stamp <= 15 )) || break
+    new=""
+    if "$SELF_DIR/tinify-claude" --session "$sid" --relaunch "$handoff.new"; then
+      new=$(cat "$handoff.new" 2>/dev/null || true)
+    fi
+    rm -f "$handoff.new"
+    carry_flags "$@"
+    rc=0
+    # if the copy could not be made, go back into the original
+    launch "$real" "$handoff" --resume "${new:-$sid}" ${KEEP[@]+"${KEEP[@]}"} || rc=$?
+  done
+  exit "$rc"
+}
+
+my_claude() { # pid — is this the Claude Code we are running inside? The first
+  # ancestor that holds a terminal must be it: a nested or unrelated session
+  # that merely inherited the hook's environment is not ours to close.
+  local p="$PPID" tty
+  while [[ -n "$p" && "$p" != 0 && "$p" != 1 ]]; do
+    [[ "$p" == "$1" ]] && return 0
+    tty=$(ps -o tty= -p "$p" 2>/dev/null | tr -d ' ')
+    [[ -z "$tty" || "$tty" == "??" || "$tty" == "?" ]] || return 1
+    p=$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ')
+  done
+  return 1
+}
+
+hand_over() { # sid — ask the shell hook to take it from here, and close Claude
+  # Code. Returns only if that did not happen.
+  [[ -n "${TINIFY_HANDOFF:-}" && -w "${TINIFY_HANDOFF:-}" ]] || return 0
+  [[ "${TINIFY_CLAUDE_PID:-}" =~ ^[0-9]+$ ]] && my_claude "$TINIFY_CLAUDE_PID" || return 0
+  printf '%s %s\n' "$1" "$(date +%s)" >"$TINIFY_HANDOFF"
+  echo "tinify-claude: closing this session; the tiny copy opens in a moment."
+  kill -TERM "$TINIFY_CLAUDE_PID" 2>/dev/null || true
+  local i
+  for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30; do
+    kill -0 "$TINIFY_CLAUDE_PID" 2>/dev/null || exit 0
+    sleep 0.1
+  done
+  : >"$TINIFY_HANDOFF"   # it stayed up: withdraw the request and carry on here
+}
+
+main() {
+  local sid="" open=1 anim=1 in_session=0 relaunch=""
+  while (($#)); do
+    case "$1" in
+      --session) shift; sid="${1:-}" ;;
+      --session=*) sid="${1#*=}" ;;
+      --no-open) open=0 ;;
+      --no-animation) anim=0 ;;
+      --in-session) in_session=1 ;;            # run by the /tinify-claude command
+      --relaunch) shift; relaunch="${1:-}" ;;  # run by the shell hook: new id goes to this file
+      -h|--help|help) usage; return ;;
+      *) die "unknown option '$1' (try --help)" ;;
+    esac
+    shift
+  done
+  [[ -z "${TINIFY_NO_OPEN:-}" ]] || open=0
+  [[ -z "${TINIFY_NO_ANIMATION:-}" ]] || anim=0
+  umask 077   # transcripts and reports are private: owner-only, like Claude Code's own
+  command -v jq >/dev/null 2>&1 || die "jq is required (brew install jq)"
+
+  # Claude Code tells its own subprocesses which session they belong to.
+  [[ -n "$sid" ]] || sid="${CLAUDE_CODE_SESSION_ID:-}"
+
+  local src
+  if [[ -n "$sid" ]]; then
+    [[ "$sid" =~ ^[A-Za-z0-9-]+$ ]] || die "that doesn't look like a session id: $sid"
+    src=$(find_session "$sid")
+    [[ -n "$src" ]] || die "no transcript found for session $sid under $PROJECTS"
+  else
+    src=$(newest_here)
+    [[ -n "$src" ]] || die "no Claude Code session found for this folder — pass --session <id>"
+    sid=$(basename "$src" .jsonl)
+  fi
+
+  # From inside a session started through the shell hook: leave the rest to
+  # the hook, which has the terminal, and close Claude Code.
+  ((in_session)) && hand_over "$sid"
+
+  local new dst tmp
+  new=$(new_uuid)
+  dst="$(dirname "$src")/$new.jsonl"
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/tinify.XXXXXX")
+  # expand now — $tmp is a local, gone by the time the EXIT trap fires
+  trap "rm -rf $(printf '%q' "$tmp")" EXIT
+
+  jq -cR 'fromjson? // empty' "$src" | jq -cs --arg sid "$new" "$TINIFY_JQ" >"$tmp/out.json"
+  jq -c '.kept[]' "$tmp/out.json" >"$tmp/kept.jsonl"
+  [[ -s "$tmp/kept.jsonl" ]] || die "nothing to tinify — this session has no conversation yet"
+
+  # Name the copy so it stands apart from its original in the /resume list.
+  local title
+  title=$(jq -r '.stats.title' "$tmp/out.json")
+  title="${title#⌁ }"   # a copy of a copy keeps one mark, not a row of them
+  jq -cn --arg t "⌁ ${title:-tiny copy}" --arg sid "$new" \
+    '{type: "ai-title", aiTitle: $t, sessionId: $sid}' >>"$tmp/kept.jsonl"
+
+  local was now
+  was=$(fsize "$src"); now=$(fsize "$tmp/kept.jsonl")
+
+  # The token story: what the session really had loaded (its own usage
+  # records) against the fixed floor every session here pays (system prompt,
+  # tools, CLAUDE.md) plus the prose that survived.
+  jq -c --arg old "$sid" --arg new "$new" --argjson was "$was" --argjson now "$now" \
+    --arg when "$(date '+%Y-%m-%d %H:%M')" --arg next "${relaunch:+open}" '
+    .stats
+    | .tokens.after = (.tokens.floor + .tokens.prose)
+    | .old = $old | .new = $new | .when = $when | .next = $next
+    | .disk = {before: $was, after: $now}
+    # whatever the categories do not account for is per-record envelope
+    | .stripped.bookkeeping.bytes = ([0, $was - $now
+        - ([.stripped | to_entries[] | select(.key != "bookkeeping") | .value.bytes] | add)] | max)
+  ' "$tmp/out.json" >"$tmp/stats.json"
+
+  mv "$tmp/kept.jsonl" "$dst"
+  [[ -z "$relaunch" ]] || printf '%s\n' "$new" >"$relaunch"
+
+  # The report: the template with this run's numbers dropped in. "<" is
+  # escaped so a title can never close the script tag.
+  # On a shared /tmp the folder name is guessable: only use it if it is ours.
+  mkdir -p "$REPORTS" 2>/dev/null || true
+  [[ -d "$REPORTS" && -O "$REPORTS" && ! -L "$REPORTS" ]] || REPORTS=$(mktemp -d "${TMPDIR:-/tmp}/tinify-claude.XXXXXX")
+  chmod 700 "$REPORTS"
+  local report="$REPORTS/$new.html"
+  jq -rRs --slurpfile d "$tmp/stats.json" \
+    'split("/*__TINIFY_DATA__*/null") | join($d[0] | del(.seq) | tojson | gsub("<"; "\\u003c"))' \
+    "$SELF_DIR/report.html" >"$report"
+
+  # In a terminal the result is shown there, as the animation. With no
+  # terminal (the slash command without the shell hook) it is plain text for
+  # Claude to relay, and the report opens in the browser.
+  local py="" hold=()
+  [[ -t 1 ]] && py=$(command -v python3 || true)
+  [[ -z "$relaunch" ]] || hold=(--hold 2.5)
+  ((anim)) || hold+=(--static)
+  if [[ -n "$py" ]] && "$py" "$SELF_DIR/animate.py" --data "$tmp/stats.json" --report "$report" \
+       ${hold[@]+"${hold[@]}"}; then
+    return
+  fi
+
+  local bw ba
+  bw=$(jq -r '.tokens.before' "$tmp/stats.json"); ba=$(jq -r '.tokens.after' "$tmp/stats.json")
+  if ((in_session)); then
+    # say why first, so this is not mistaken for the restart having failed
+    echo "tinify-claude: this session was started before the tinify-claude shell hook was loaded, so it cannot close and reopen itself. The tiny copy was still made; the original is untouched."
+    echo "  to fix    quit Claude Code, open a new terminal (or run: source ~/.zshrc), and start claude again. Sessions started that way restart on the copy by themselves."
+  else
+    echo "tinify-claude: made a tiny copy of this session. The original is untouched."
+  fi
+  # under 5% is noise against an estimate — say so instead of printing −0%
+  if ((bw > 0 && (bw - ba) * 100 / bw >= 5)); then
+    echo "  context   $(ktok "$bw") → ~$(ktok "$ba") tokens (−$(( ((bw - ba) * 200 / bw + 1) / 2 ))%)"
+  else
+    echo "  context   no real saving — this session is still small"
+  fi
+  echo "  on disk   $(hsize "$was") → $(hsize "$now")"
+  jq -r '"  kept      \(.messages.prompts) prompts and \(.messages.replies) replies, word for word",
+         "  stripped  \(.stripped.tool_calls.count) tool calls, \(.stripped.tool_results.count) tool results, \(.stripped.thinking.count) thinking blocks, \(.stripped.images.count) images, \(.stripped.abandoned.count) abandoned \(if .stripped.abandoned.count == 1 then "retry" else "retries" end)"' \
+    "$tmp/stats.json"
+  echo "  resume    /resume $new   (or from a shell: claude --resume $new)"
+  echo "  report    $report"
+
+  if ((open)) && [[ -z "$relaunch" ]]; then
+    if command -v open >/dev/null 2>&1; then open "$report" 2>/dev/null || true
+    elif command -v xdg-open >/dev/null 2>&1; then xdg-open "$report" >/dev/null 2>&1 || true
+    fi
+  fi
+}
+
+if [[ "${1:-}" == run ]]; then shift; cmd_run "$@"; fi
+main "$@"
