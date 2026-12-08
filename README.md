@@ -101,39 +101,6 @@ The copy itself is one pass over the session's transcript with `jq`: follow
 the live thread of the conversation, keep the text, re-link what's left so it
 resumes as a normal session.
 
-## What the installer touches
-
-Everything stays inside your home folder. No `sudo`, no background process,
-no network access after the download, no telemetry.
-
-| Where | What |
-|---|---|
-| `~/.tinify-claude` | the files (only when installed with the one-liner) |
-| `~/.claude/skills/tinify-claude` | a link to them: this is the slash command |
-| `~/.zshrc`, `~/.bashrc` | one line each, ending in `# tinify-claude` |
-
-Your transcripts never leave your machine. Copies are written next to the
-originals, readable only by you.
-
-**Uninstall:** `~/.tinify-claude/install.sh --remove` (or `./install.sh --remove`
-in your clone), then delete the folder.
-
-## Good to know
-
-- **Open a new terminal after installing.** A session started before the shell
-  function was loaded can't restart itself. There, `/tinify-claude` still makes
-  the copy and gives you a `/resume <id>` line to type.
-- **The "after" token figure is an estimate**: what every session in that
-  folder starts with, plus the kept text at 2.5 characters per token. The
-  "before" figure is read from the session's own usage records.
-- **Small sessions** (under 5% to save) get a short summary instead of the
-  animation.
-- `TINIFY_NO_ANIMATION=1` turns the motion off. Any key skips it.
-- Built and tested on macOS with zsh and bash. It is written to run on Linux
-  too, but has not been tested there yet.
-- Claude Code's transcript format is internal and can change between
-  versions. This was built against 2.1.337 to 2.1.339.
-
 ## Credits
 
 The idea and the stripping logic come from the digest feature in
