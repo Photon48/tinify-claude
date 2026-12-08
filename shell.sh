@@ -13,9 +13,11 @@ TINIFY_CLAUDE="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd)/tin
 tinify-claude() { "$TINIFY_CLAUDE" "$@"; }
 
 claude() {
-  if [ -x "$TINIFY_CLAUDE" ]; then
+  # only go through the script if it is there and intact; otherwise plain
+  # claude, so a moved folder or a bad update can never stop claude starting
+  if [ -x "$TINIFY_CLAUDE" ] && bash -n "$TINIFY_CLAUDE" 2>/dev/null; then
     "$TINIFY_CLAUDE" run "$@"
   else
-    command claude "$@"   # the folder moved or went away: plain claude
+    command claude "$@"
   fi
 }
