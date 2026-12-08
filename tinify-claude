@@ -78,6 +78,15 @@ newest_here() { # the most recently written transcript for the current folder
 TINIFY_JQ='
 def bytes: tojson | utf8bytelength;
 def is_msg: .type=="user" or .type=="assistant";
+# something the person typed, as opposed to the notes Claude Code files under
+# "user" around local commands (kept in the copy, but not counted as prompts)
+def is_prompt: .type=="user" and .isMeta != true
+  and ((.message.content | if type=="string" then . else (map(.text? // "") | join("")) end)
+       | test("^\\s*<(local-command-|command-name>|command-message>)") | not);
+def used: (.message.usage // {})
+  | (.input_tokens//0) + (.cache_read_input_tokens//0) + (.cache_creation_input_tokens//0);
+def prose_chars: .message.content
+  | if type=="string" then length else ([.[]? | select(.type? == "text") | .text | length] | add // 0) end;
 # our own slash command, mid-flight, is not part of the conversation
 def is_self: (.message.content | tostring) | test("<command-name>/?tinify-claude</command-name>");
 
@@ -98,6 +107,11 @@ def is_self: (.message.content | tostring) | test("<command-name>/?tinify-claude
         then (.message.content |= map(select(.type? == "text"))) | del(.toolUseResult)
       else . end
     | select((.message.content|type) != "array" or (.message.content|length) > 0)
+    # the usage a reply recorded describes the old, full context. Claude Code
+    # reads the size of the session from the last one (/context, auto-compact), so
+    # zero them and let it measure the copy afresh.
+    | if .type=="assistant" and .message.usage != null
+        then (.message.usage | .. | select(type=="number")) |= 0 else . end
     | .sessionId = $sid ] as $a
 | [ range(0; $a|length) as $i
     | $a[$i] | .parentUuid = (if $i==0 then null else $a[$i-1].uuid end) ] as $kept
@@ -111,9 +125,13 @@ def is_self: (.message.content | tostring) | test("<command-name>/?tinify-claude
 | ($offall | map(select(only_results))) as $offres
 | ($offall | map(select(only_results | not))) as $off
 | ($all | map(select(is_msg | not))) as $meta
-| [ $all[] | select(.type=="assistant") | .message.usage | select(. != null)
-    | (.input_tokens//0) + (.cache_read_input_tokens//0) + (.cache_creation_input_tokens//0)
-    | select(. > 0) ] as $usage
+| [ $all[] | select(.type=="assistant") | used | select(. > 0) ] as $usage
+# What every session here loads before any conversation: the first reply that
+# recorded real usage, less the prose that was already in context by then. (In
+# a copy the kept replies carry no usage, so that reply is the first new one.)
+| ($live | map(.type=="assistant" and used > 0) | index(true)) as $fi
+| (if $fi == null then 0
+   else [0, ($live[$fi] | used) - (($live[:$fi] | map(prose_chars) | add // 0) / 2.5 | floor)] | max end) as $floor
 | ([ $kept[] | .message.content
      | if type=="string" then . else ([.[]? | select(.type=="text") | .text] | join(" ")) end ]
    | join(" ") | length) as $prose
@@ -128,7 +146,7 @@ def is_self: (.message.content | tostring) | test("<command-name>/?tinify-claude
                   | if . == null then "" elif length > 60 then .[:60] + "…" else . end)),
       cwd: ([ $all[] | .cwd | select(. != null) ] | last // ""),
       messages: {
-        prompts: ($kept | map(select(.type=="user")) | length),
+        prompts: ($kept | map(select(is_prompt)) | length),
         replies: ($kept | map(select(.type=="assistant")) | length)
       },
       stripped: {
@@ -152,7 +170,7 @@ def is_self: (.message.content | tostring) | test("<command-name>/?tinify-claude
                            else ["r", bytes] end) end ],
       tokens: {
         before: ($usage | last // 0),
-        floor:  ($usage | first // 0),
+        floor:  $floor,
         prose:  ($prose / 2.5 | floor)
       }
     } }
@@ -223,8 +241,12 @@ cmd_run() { # args… — what the shell hook runs in place of `claude`
     rm -f "$handoff.new"
     carry_flags "$@"
     rc=0
-    # if the copy could not be made, go back into the original
-    launch "$real" "$handoff" --resume "${new:-$sid}" ${KEEP[@]+"${KEEP[@]}"} || rc=$?
+    # Open on the copy and have it show /context first, so the smaller session
+    # is there to see. If the copy could not be made, go back into the original.
+    local first=()
+    [[ -n "$new" && -z "${TINIFY_NO_CONTEXT:-}" ]] && first=("/context")
+    launch "$real" "$handoff" --resume "${new:-$sid}" ${first[@]+"${first[@]}"} \
+      ${KEEP[@]+"${KEEP[@]}"} || rc=$?
   done
   exit "$rc"
 }

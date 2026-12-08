@@ -57,7 +57,8 @@ In any Claude Code session:
 1. The session closes.
 2. A few seconds of animation show what is being dropped and what it saves.
 3. Claude Code opens again on the tiny copy, with the options you started it with
-   (model, permission mode and so on).
+   (model, permission mode and so on), and shows `/context` so you can see the
+   smaller session for yourself.
 
 To go back to the full session: `claude --resume <original id>` (Claude Code
 prints the id when it closes).
